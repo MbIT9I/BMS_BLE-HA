@@ -1,11 +1,12 @@
 """Home Assistant coordinator for BLE Battery Management System integration."""
 
 from collections import deque
+import asyncio
 from datetime import timedelta
 from time import monotonic
 from typing import Final
 
-from aiobmsble import BMSSample
+from aiobmsble import BMSInfo, BMSSample
 from aiobmsble.basebms import BaseBMS
 from bleak.backends.device import BLEDevice
 from bleak.exc import BleakError
@@ -42,11 +43,12 @@ class BTBmsCoordinator(DataUpdateCoordinator[BMSSample]):
             always_update=False,  # only update when sensor value has changed
             config_entry=config_entry,
         )
-        self._device: Final = bms_device
+        self._device: Final[BaseBMS] = bms_device
+        self._io_lock: asyncio.Lock = asyncio.Lock()
         self._link_q: deque[bool] = deque(
             [False], maxlen=100
         )  # track BMS update issues
-        self._mac: Final = ble_device.address
+        self._mac: Final[str] = ble_device.address
         self._stale: bool = False  # indicates no BMS response for significant time
 
         LOGGER.debug(
@@ -69,7 +71,6 @@ class BTBmsCoordinator(DataUpdateCoordinator[BMSSample]):
     @property
     def rssi(self) -> int | None:
         """Return RSSI value for target BMS."""
-
         service_info: BluetoothServiceInfoBleak | None = async_last_service_info(
             self.hass, address=self._mac, connectable=True
         )
@@ -78,16 +79,16 @@ class BTBmsCoordinator(DataUpdateCoordinator[BMSSample]):
     @property
     def link_quality(self) -> int:
         """Gives the percentage of successful BMS reads out of the last 100 attempts."""
-
         return self._link_q.count(True) * 100 // len(self._link_q)
 
     async def async_shutdown(self) -> None:
         """Shutdown coordinator and any connection."""
         LOGGER.debug("Shutting down BMS (%s)", self.name)
         await super().async_shutdown()
-        await self._device.disconnect()
+        await self._device.disconnect(reset=True)
 
     def _device_stale(self) -> bool:
+        """Check whether the device is stale and a reconnect is needed."""
         if self._link_q[-1]:
             self._stale = False
         elif (
@@ -95,7 +96,7 @@ class BTBmsCoordinator(DataUpdateCoordinator[BMSSample]):
             and self.link_quality <= 10
             and list(self._link_q)[-10:] == [False] * 10
         ):
-            rssi: Final = self.rssi
+            rssi: Final[int | None] = self.rssi
             LOGGER.error(
                 "%s: BMS is stale, triggering reconnect%s!",
                 self.name,
@@ -108,54 +109,94 @@ class BTBmsCoordinator(DataUpdateCoordinator[BMSSample]):
         return self._stale
 
     async def _async_setup(self) -> None:
-        bms_info: Final = await self._device.device_info()
-        self.device_info.update(
-            DeviceInfo(
-                name=bms_info.get("name") or self.name,
-                manufacturer=bms_info.get("manufacturer")
-                or self._device.INFO.get("default_manufacturer"),
-                model=bms_info.get("model") or self._device.INFO.get("default_model"),
-                sw_version=bms_info.get("sw_version") or bms_info.get("fw_version"),
-                hw_version=bms_info.get("hw_version"),
-                model_id=bms_info.get("model_id"),
-                serial_number=bms_info.get("serial_number"),
+        """Fetch static device info.
+
+        Some BMS BLE implementations can lock up on aggressive GATT service
+        discovery. Treat device_info as best-effort during setup to avoid
+        hard-failing the config entry and to reduce reconnect storms.
+        """
+        async with self._io_lock:
+            bms_info: BMSInfo = {}
+            try:
+                bms_info = await asyncio.wait_for(
+                    self._device.device_info(), timeout=30
+                )
+            except Exception as err:  # noqa: BLE001
+                rssi: Final[int | None] = self.rssi
+                LOGGER.warning(
+                    "%s: device_info failed during setup; continuing with defaults%s: %s (%s)",
+                    self.name,
+                    f", check signal strength ({rssi} dBm)"
+                    if rssi is not None and rssi < LOW_RSSI
+                    else "",
+                    err,
+                    type(err).__name__,
+                )
+                try:
+                    await self._device.disconnect(reset=True)
+                except Exception:  # noqa: BLE001
+                    pass
+                await asyncio.sleep(5)
+
+            self.device_info.update(
+                DeviceInfo(
+                    name=bms_info.get("name") or self.name,
+                    manufacturer=bms_info.get("manufacturer")
+                    or self._device.INFO.get("default_manufacturer"),
+                    model=bms_info.get("model") or self._device.INFO.get("default_model"),
+                    sw_version=bms_info.get("sw_version") or bms_info.get("fw_version"),
+                    hw_version=bms_info.get("hw_version"),
+                    model_id=bms_info.get("model_id"),
+                    serial_number=bms_info.get("serial_number"),
+                )
             )
-        )
 
     async def _async_update_data(self) -> BMSSample:
         """Return the latest data from the device."""
-
         LOGGER.debug("%s: BMS data update", self.name)
 
-        if self._device_stale():
-            await self._device.disconnect(reset=True)
+        async with self._io_lock:
+            if self._device_stale():
+                await self._device.disconnect(reset=True)
 
-        start: Final = monotonic()
-        try:
-            if not (bms_data := await self._device.async_update()):
-                raise UpdateFailed("no valid data received.")
-        except TimeoutError as err:
-            raise UpdateFailed(
-                translation_domain=DOMAIN, translation_key="bms_timeout"
-            ) from err
-        except (BleakError, EOFError) as err:
-            rssi: Final = self.rssi
-            raise UpdateFailed(
-                translation_domain=DOMAIN,
-                translation_key="bms_com_fail_rssi"
-                if rssi is not None and rssi < LOW_RSSI
-                else "bms_com_fail",
-                translation_placeholders={
-                    "rssi": f"{rssi}" if rssi is not None else "--",
-                    "err_msg": f"{err!s} ({type(err).__name__})",
-                },
-            ) from err
-        finally:
-            self._link_q.extend(
-                [False] * (1 + int((monotonic() - start) / UPDATE_INTERVAL))
-            )
+            start: Final[float] = monotonic()
+            try:
+                bms_data = await asyncio.wait_for(
+                    self._device.async_update(), timeout=25
+                )
+                if not bms_data:
+                    raise UpdateFailed("no valid data received.")
+            except TimeoutError as err:
+                try:
+                    await self._device.disconnect(reset=True)
+                except Exception:  # noqa: BLE001
+                    pass
+                raise UpdateFailed(
+                    translation_domain=DOMAIN,
+                    translation_key="bms_timeout",
+                ) from err
+            except (BleakError, EOFError) as err:
+                try:
+                    await self._device.disconnect(reset=True)
+                except Exception:  # noqa: BLE001
+                    pass
 
-        self._link_q[-1] = True  # set success
-        LOGGER.debug("%s: BMS data sample %s", self.name, bms_data)
+                rssi: Final[int | None] = self.rssi
+                raise UpdateFailed(
+                    translation_domain=DOMAIN,
+                    translation_key="bms_com_fail_rssi"
+                    if rssi is not None and rssi < LOW_RSSI
+                    else "bms_com_fail",
+                    translation_placeholders={
+                        "rssi": f"{rssi}" if rssi is not None else "--",
+                        "err_msg": f"{err!s} ({type(err).__name__})",
+                    },
+                ) from err
+            finally:
+                self._link_q.extend(
+                    [False] * (1 + int((monotonic() - start) / UPDATE_INTERVAL))
+                )
 
-        return bms_data
+            self._link_q[-1] = True
+            LOGGER.debug("%s: BMS data sample %s", self.name, bms_data)
+            return bms_data
